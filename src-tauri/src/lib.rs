@@ -10,6 +10,8 @@ pub mod cli;
 mod clipboard;
 mod commands;
 pub mod engine_supervisor;
+#[cfg(target_os = "linux")]
+mod gtk_layer_shell;
 mod helpers;
 mod input;
 mod llm_client;

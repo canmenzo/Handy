@@ -26,7 +26,7 @@ serde = { version = "1", features = ["derive"] }
 
 [dependencies]
 once_cell = "1"
-tauri = { version = "2.12.5", features = [
+tauri = { version = "2.13.1", features = [
   "protocol-asset",
   "macos-private-api",
   "tray-icon",
@@ -147,8 +147,7 @@ objc2-app-kit = "0.3"
 objc2-service-management = "0.3.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-gtk-layer-shell = { version = "0.8", features = ["v0_6"] }
-gtk = "0.18"
+gtk = "0.19"
 transcribe-cpp = { version = "0.4.0", default-features = false, features = [
   "dynamic-backends",
   "vulkan",
