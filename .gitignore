@@ -45,3 +45,13 @@ result
 
 # Python bytecode (scripts/)
 __pycache__/
+
+# Agent instructions stay local
+CLAUDE.md
+CLAUDE.local.md
+AGENTS.md
+GEMINI.md
+.claude/
+.codex/
+.cursor/
+.scratch/
