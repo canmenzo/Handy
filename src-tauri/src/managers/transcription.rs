@@ -1,19 +1,29 @@
+use crate::audio_toolkit::chunking;
 use crate::audio_toolkit::{
     apply_custom_words, detect_output_language, normalize_transcription_output,
     remove_filler_words, OutputLanguageEvidence,
 };
-use crate::chinese_script::{convert_chinese_script, ChineseVariety};
+use crate::chinese_script::{chinese_variety_for_text, convert_chinese_script};
 use crate::engine_supervisor::{
-    DeviceInfo, DeviceSelector, EngineError, EngineSupervisor, LoadSpec, LoadedInfo,
-    StreamProgress, Unloading,
+    CancelMark, DeviceInfo, DeviceSelector, EngineError, EngineSupervisor, LoadSpec, LoadedInfo,
+    Unloading,
 };
-use crate::managers::audio::AudioRecordingManager;
+use crate::language_detection::speech::speech_head;
+use crate::language_detection::{
+    IdentifyError, LanguageDecision, LanguageDetector, LanguageSource, Plan,
+};
+use crate::managers::audio::{create_smoothed_detector, AudioRecordingManager};
 use crate::managers::model::ModelManager;
+use crate::notices::{self, Notice, NoticeCode, NoticeSource};
+use crate::overlay;
 use crate::settings::{
     get_settings, AppSettings, ChineseScript, ModelUnloadTimeout, TranscribeAcceleratorSetting,
 };
 use anyhow::Result;
+use chunked::{ChunkSetup, ChunkedDecode};
+use live::LiveSession;
 use log::{debug, error, info, warn};
+use policy::{batch_decode, live_decode, BatchDecode, ModelTraits};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -23,11 +33,18 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_specta::Event;
-use transcribe_cpp::{Backend, RunExtension, RunOptions, StreamOptions, Task, WhisperRunOptions};
+use transcribe_cpp::{Backend, RunOptions, Task, Transcript};
+
+mod chunked;
+mod job;
+mod live;
+pub mod policy;
+
+pub use job::ChunkControl;
 
 const STREAM_PERF_LOG_INTERVAL: Duration = Duration::from_secs(5);
 
-fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+pub(crate) fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(message) = payload.downcast_ref::<&str>() {
         (*message).to_string()
     } else if let Some(message) = payload.downcast_ref::<String>() {
@@ -88,21 +105,19 @@ pub struct StreamPhaseEvent {
 /// is processed before finalize runs.
 enum StreamCmd {
     Feed(Vec<f32>),
-    /// Flush the stream and reply with the final text, or `None` if no
-    /// usable stream exists (caller should fall back to batch transcription).
-    /// `Err(Cancelled)` if the finalize itself was cancelled.
-    Finalize(mpsc::Sender<StreamFinalizeReply>),
+    /// Flush the live decode and reply with what it decoded, or `None` if
+    /// there is no usable live result (caller should fall back to batch
+    /// transcription). `Err(Cancelled)` if the finalize itself was cancelled.
+    /// `samples` is the whole recording's length, for a chunked decode that
+    /// checks it saw it all.
+    Finalize {
+        reply: mpsc::Sender<StreamFinalizeReply>,
+        samples: usize,
+    },
     Cancel,
 }
 
-type StreamFinalizeReply = Result<Option<FinalizedStreamText>, EngineError>;
-
-struct FinalizedStreamText {
-    text: String,
-    output_language: OutputLanguageEvidence,
-    /// The streaming model's supported languages, for text-based detection.
-    supported_languages: Vec<String>,
-}
+type StreamFinalizeReply = Result<Option<RunOutcome>, EngineError>;
 
 /// Routes real-time audio frames to the active streaming worker. Shared between
 /// the [`TranscriptionManager`] (opens/closes the route) and the audio recorder's
@@ -110,44 +125,56 @@ struct FinalizedStreamText {
 /// directly, so a frame with no stream pending costs a single relaxed atomic
 /// load — no Tauri state lookup, no mutex lock.
 pub struct StreamRouter {
-    /// Command channel to the active streaming worker, present from
-    /// `start_stream` until `finalize_stream`/`cancel_stream`.
-    tx: Mutex<Option<mpsc::Sender<StreamCmd>>>,
+    /// The active streaming worker's route, present from `start_stream`
+    /// until `finalize_live`/`cancel_stream`.
+    route: Mutex<Option<Route>>,
     /// True while a stream is pending or active (channel is open). The audio
     /// callback checks this first to avoid the mutex lock when no stream runs.
     open: Arc<AtomicBool>,
 }
 
+/// One streaming worker's command channel.
+struct Route {
+    tx: mpsc::Sender<StreamCmd>,
+    /// Set by `cancel_stream`, so the worker drops audio still queued ahead
+    /// of the `Cancel` instead of decoding it.
+    cancelled: Arc<AtomicBool>,
+}
+
 impl StreamRouter {
     fn new() -> Self {
         Self {
-            tx: Mutex::new(None),
+            route: Mutex::new(None),
             open: Arc::new(AtomicBool::new(false)),
         }
     }
 
     /// Open a fresh command channel for a new streaming session, returning the
-    /// receiver the worker should drain. Caller must ensure no prior channel is
-    /// still open.
-    fn open(&self) -> mpsc::Receiver<StreamCmd> {
+    /// receiver the worker should drain and its cancel flag. Caller must
+    /// ensure no prior channel is still open.
+    fn open(&self) -> (mpsc::Receiver<StreamCmd>, Arc<AtomicBool>) {
         let (tx, rx) = mpsc::channel::<StreamCmd>();
-        *self.tx.lock().unwrap() = Some(tx);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        *self.route.lock().unwrap() = Some(Route {
+            tx,
+            cancelled: Arc::clone(&cancelled),
+        });
         self.open.store(true, Ordering::Relaxed);
-        rx
+        (rx, cancelled)
     }
 
-    /// Take the sender out (closing the channel to new feeds). Returns the
-    /// sender so the caller can send the final `Finalize`/`Cancel` command.
-    fn take(&self) -> Option<mpsc::Sender<StreamCmd>> {
+    /// Take the route out (closing the channel to new feeds), so the caller
+    /// can send the final `Finalize`/`Cancel` command.
+    fn take(&self) -> Option<Route> {
         self.open.store(false, Ordering::Relaxed);
-        self.tx.lock().unwrap().take()
+        self.route.lock().unwrap().take()
     }
 
     /// Drop the channel and mark closed without sending a final command (used
     /// when the worker exits without a finalize/cancel handshake).
     fn clear(&self) {
         self.open.store(false, Ordering::Relaxed);
-        *self.tx.lock().unwrap() = None;
+        *self.route.lock().unwrap() = None;
     }
 
     /// Forward a 16 kHz frame to the active streaming worker. Cheap no-op (a
@@ -156,8 +183,8 @@ impl StreamRouter {
         if !self.open.load(Ordering::Relaxed) {
             return;
         }
-        if let Some(tx) = self.tx.lock().unwrap().as_ref() {
-            let _ = tx.send(StreamCmd::Feed(frame.to_vec()));
+        if let Some(route) = self.route.lock().unwrap().as_ref() {
+            let _ = route.tx.send(StreamCmd::Feed(frame.to_vec()));
         }
     }
 
@@ -245,6 +272,12 @@ pub struct TranscriptionManager {
     /// yet. This prevents a second worker from starting after finalize/cancel
     /// closes the router but before the first worker has fully exited.
     active_stream_worker: Arc<AtomicU64>,
+    /// True while a background job is queued or running. It holds the model,
+    /// so one transcript is never written by two models.
+    job_active: Arc<AtomicBool>,
+    /// Handy's spoken-language detector, loaded in this process on first
+    /// use and unloaded with the model.
+    language_detector: Arc<LanguageDetector>,
 }
 
 impl TranscriptionManager {
@@ -264,6 +297,8 @@ impl TranscriptionManager {
             stream_active: Arc::new(AtomicBool::new(false)),
             next_stream_worker_id: Arc::new(AtomicU64::new(1)),
             active_stream_worker: Arc::new(AtomicU64::new(0)),
+            job_active: Arc::new(AtomicBool::new(false)),
+            language_detector: Arc::new(LanguageDetector::default()),
         };
 
         // Start the idle watcher
@@ -291,12 +326,12 @@ impl TranscriptionManager {
                         continue;
                     }
 
-                    // While recording, keep the idle timer fresh so the
-                    // model is never unloaded mid-session.
+                    // While recording or transcribing a file, keep the idle
+                    // timer fresh so the model is never unloaded mid-session.
                     let is_recording = app_handle_cloned
                         .try_state::<Arc<AudioRecordingManager>>()
                         .is_some_and(|a| a.is_recording());
-                    if is_recording {
+                    if is_recording || manager_cloned.job_active() {
                         manager_cloned.touch_activity();
                         continue;
                     }
@@ -432,6 +467,7 @@ impl TranscriptionManager {
     /// it. Only the worker's exit is left to wait for.
     fn begin_unload(&self) -> Unloading {
         let unloading = self.engine.unload();
+        self.language_detector.unload();
         {
             let mut current_model = self.current_model_id.lock().unwrap();
             *current_model = None;
@@ -466,6 +502,11 @@ impl TranscriptionManager {
     /// is loaded. Never waits for the worker to exit, so it is safe on any
     /// thread, including the event loop.
     pub fn maybe_unload_immediately(&self, context: &str) {
+        // A file job keeps the model for its remaining chunks; it unloads
+        // the model itself when it ends.
+        if self.job_active() {
+            return;
+        }
         let settings = get_settings(&self.app_handle);
         if settings.model_unload_timeout == ModelUnloadTimeout::Immediately
             && self.is_model_loaded()
@@ -583,7 +624,8 @@ impl TranscriptionManager {
                 device,
             })
             .map_err(|e| {
-                let error_msg = format!("Failed to load model {}: {}", model_id, e);
+                // The worker's error already says it failed to load.
+                let error_msg = e.to_string();
                 emit_loading_failed(&error_msg);
                 anyhow::anyhow!(error_msg)
             })?;
@@ -603,13 +645,14 @@ impl TranscriptionManager {
         // fallback under Auto or after a GPU crash); log what loaded.
         info!(
             "Loaded transcribe-cpp model '{}' (requested {:?}, requested device {}, \
-             bound backend '{}', bound device '{}', supports_streaming={}, \
+             bound backend '{}', bound device '{}' (uuid {}), supports_streaming={}, \
              supports_translate={}, supports_language_detect={})",
             model_id,
             backend,
             requested_device,
             info.backend,
             info.device,
+            info.device_uuid.as_deref().unwrap_or("none"),
             caps.supports_streaming,
             caps.supports_translate,
             caps.supports_language_detect
@@ -634,6 +677,12 @@ impl TranscriptionManager {
                 error: None,
             },
         );
+        // Only this code: the source's other notices aren't about the model.
+        for source in [NoticeSource::Dictation, NoticeSource::Model] {
+            for code in [NoticeCode::ModelLoadFailed, NoticeCode::NoModelSelected] {
+                notices::clear_matching(&self.app_handle, source, Some(code));
+            }
+        }
 
         let load_duration = load_start.elapsed();
         debug!(
@@ -644,16 +693,18 @@ impl TranscriptionManager {
         Ok(())
     }
 
-    /// Kicks off the model loading in a background thread if it's not already loaded
-    pub fn initiate_model_load(&self) {
+    /// Starts loading the model in the background unless it's loaded or
+    /// loading, and returns whether it did. Only a dictation sets
+    /// `raise_notice`: file jobs and Settings report their own failures.
+    pub fn initiate_model_load(&self, raise_notice: bool) -> bool {
         let mut is_loading = self.is_loading.lock().unwrap();
         if *is_loading {
-            return;
+            return false;
         }
 
         let reload_pending = self.reload_model_on_next_use.load(Ordering::Acquire);
         if !reload_pending && self.is_model_loaded() {
-            return;
+            return false;
         }
 
         *is_loading = true;
@@ -666,12 +717,54 @@ impl TranscriptionManager {
             }
             let settings = get_settings(&self_clone.app_handle);
             if let Err(e) = self_clone.load_model(&settings.selected_model) {
-                error!("Failed to load model: {}", e);
+                error!("Failed to load model {}: {}", settings.selected_model, e);
+                if raise_notice {
+                    self_clone.raise_model_load_failed(&settings.selected_model, &e);
+                }
             }
             let mut is_loading = self_clone.is_loading.lock().unwrap();
             *is_loading = false;
             self_clone.loading_condvar.notify_all();
         });
+        true
+    }
+
+    /// Ends when a model next loads.
+    pub fn model_load_notice(
+        &self,
+        model_id: &str,
+        error: &anyhow::Error,
+        source: NoticeSource,
+    ) -> Notice {
+        let detail = match self.model_manager.get_model_info(model_id) {
+            Some(model) => format!("{}: {error}", model.name),
+            None => error.to_string(),
+        };
+        Notice::new(NoticeCode::ModelLoadFailed, source).with_detail(detail)
+    }
+
+    pub fn raise_model_load_failed(&self, model_id: &str, error: &anyhow::Error) {
+        let notice = self.model_load_notice(model_id, error, NoticeSource::Dictation);
+        self.raise_dictation_notice(notice);
+    }
+
+    /// The selection is empty (its files were gone at startup), so there is
+    /// nothing to load. Ends when a model next loads.
+    pub fn raise_no_model_selected(&self) {
+        self.raise_dictation_notice(Notice::new(
+            NoticeCode::NoModelSelected,
+            NoticeSource::Dictation,
+        ));
+    }
+
+    fn raise_dictation_notice(&self, notice: Notice) {
+        // A recording in progress keeps the overlay; its transcription fails
+        // next and reports that itself.
+        if overlay::is_session_showing() {
+            notices::raise_without_overlay(&self.app_handle, notice);
+        } else {
+            notices::raise(&self.app_handle, notice);
+        }
     }
 
     pub fn get_current_model(&self) -> Option<String> {
@@ -686,6 +779,24 @@ impl TranscriptionManager {
         self.engine.loaded().map(|info| info.backend)
     }
 
+    /// Whether a file job is queued or running, which holds the model.
+    pub fn job_active(&self) -> bool {
+        self.job_active.load(Ordering::Acquire)
+    }
+
+    pub fn set_job_active(&self, active: bool) {
+        self.job_active.store(active, Ordering::Release);
+    }
+
+    /// Refuses a model switch, unload or delete while a file job holds the
+    /// model.
+    pub fn ensure_model_unlocked(&self) -> std::result::Result<(), String> {
+        if self.job_active() {
+            return Err("The model can't change while a file is transcribing".to_string());
+        }
+        Ok(())
+    }
+
     /// Whether a live streaming run is currently in flight.
     pub fn is_streaming(&self) -> bool {
         self.stream_active.load(Ordering::Acquire)
@@ -697,16 +808,17 @@ impl TranscriptionManager {
         Arc::clone(&self.router)
     }
 
-    /// Begin a live streaming transcription on the held engine's session.
-    /// Audio frames pushed via [`StreamRouter::feed`] (captured directly by the
-    /// audio recorder) are decoded incrementally and emitted to the overlay as
-    /// [`StreamTextEvent`].
+    /// Begin a recording's live decode on the held engine's session. Audio
+    /// frames pushed via [`StreamRouter::feed`] (captured directly by the
+    /// audio recorder) are streamed, with preview text emitted to the overlay
+    /// as [`StreamTextEvent`], or cut into long-form chunks decoded as the
+    /// recording goes; [`policy::live_decode`] picks which.
     ///
     /// Non-blocking: spawns a worker that waits for any in-progress model load,
-    /// verifies the model supports streaming, then begins the stream. If the
-    /// model can't stream, the worker idles until finalize/cancel and reports
-    /// `None` so the caller falls back to batch transcription. Frames sent
-    /// before the stream begins queue on the channel and are not lost.
+    /// then begins the live decode the loaded model calls for. With none, the
+    /// worker idles until finalize/cancel and reports `None` so the caller
+    /// falls back to batch transcription. Frames sent before the decode begins
+    /// queue on the channel and are not lost.
     pub fn start_stream(&self) {
         if self.router.is_open() || self.active_stream_worker.load(Ordering::Acquire) != 0 {
             warn!("start_stream called while a stream worker is already active");
@@ -721,14 +833,19 @@ impl TranscriptionManager {
             warn!("start_stream lost a race with another stream worker");
             return;
         }
-        let rx = self.router.open();
+        let (rx, cancelled) = self.router.open();
         self.stream_active.store(false, Ordering::Release);
 
         let manager = self.clone();
-        thread::spawn(move || manager.run_stream_worker(rx, worker_id));
+        thread::spawn(move || manager.run_stream_worker(rx, cancelled, worker_id));
     }
 
-    fn run_stream_worker(&self, rx: mpsc::Receiver<StreamCmd>, worker_id: u64) {
+    fn run_stream_worker(
+        &self,
+        rx: mpsc::Receiver<StreamCmd>,
+        cancelled: Arc<AtomicBool>,
+        worker_id: u64,
+    ) {
         let _worker = StreamWorkerGuard {
             worker_id,
             active_stream_worker: Arc::clone(&self.active_stream_worker),
@@ -746,9 +863,8 @@ impl TranscriptionManager {
 
         let model_id = self.get_current_model().unwrap_or_default();
 
-        // Models without streaming fall back to batch. The loaded model (not
-        // the ModelManager copy) is the source of truth for run-path
-        // capabilities.
+        // The loaded model (not the ModelManager copy) is the source of truth
+        // for run-path capabilities.
         let Some(info) = self.engine.loaded() else {
             info!(
                 "Live preview: model '{}' is not a loaded transcribe-cpp model; \
@@ -770,190 +886,75 @@ impl TranscriptionManager {
             caps.supports_translate,
             caps.languages,
         );
-        if !caps.supports_streaming {
+        let mode = live_decode(
+            ModelTraits::of(&info),
+            get_settings(&self.app_handle).long_form_chunking,
+        );
+        let Some(mut session) = LiveSession::begin(self, mode, &info, &model_id) else {
+            // Nothing to decode live: the recording is transcribed in batch.
             self.router.clear();
             drain_until_finalize(rx);
             return;
-        }
-        let languages = caps.languages.clone();
-
-        // Build run options mirroring the offline transcribe-cpp path: task +
-        // language gated against what the model actually advertises.
-        let settings = get_settings(&self.app_handle);
-        let effective_language =
-            effective_language_for_model(&settings, self.model_manager.as_ref(), &model_id);
-        let run_plan = transcribe_cpp_run_plan(
-            settings.translate_to_english,
-            &effective_language,
-            &languages,
-            caps.supports_translate,
-        );
-        let output_language = resolve_output_language_evidence(
-            &settings,
-            run_plan.language.as_deref(),
-            &languages,
-            run_plan.target_language.as_deref() == Some("en"),
-        );
-        let run_options = RunOptions {
-            task: run_plan.task,
-            language: run_plan.language,
-            target_language: run_plan.target_language,
-            ..Default::default()
         };
-
-        // Feed results arrive on the engine's thread; this callback only
-        // converts and emits preview text.
-        let perf = Arc::new(Mutex::new(StreamPerf::new()));
-        let on_progress = {
-            let perf = Arc::clone(&perf);
-            let app_handle = self.app_handle.clone();
-            let languages = languages.clone();
-            let mut preview_script = PreviewScript::new(settings.chinese_script, &output_language);
-            move |progress: StreamProgress| {
-                let mut perf = lock_perf(&perf);
-                perf.record_compute(progress.elapsed);
-                perf.record_update(&progress.update);
-                if let Some(text) = progress.text {
-                    perf.record_emit();
-                    let (committed, tentative) =
-                        preview_script.convert(&text.committed, &text.tentative, &languages);
-                    emit_stream_text(&app_handle, &committed, &tentative);
-                }
-                perf.maybe_log();
-            }
-        };
-
-        // Run the stream in the engine's worker process. Feeds are queued
-        // without waiting; a crashed or hung worker makes finalize report no
-        // result, and the caller falls back to batch transcription. StreamOptions::default()
-        // uses CommitPolicy::Auto and lets the family pick its own streaming
-        // strategy (no family-specific ext).
-        let stream =
-            match self
-                .engine
-                .start_stream(run_options, StreamOptions::default(), on_progress)
-            {
-                Ok(stream) => stream,
-                Err(e) => {
-                    error!("Failed to begin stream: {}", e);
-                    self.forget_model_if_engine_dropped(&model_id, &e.to_string());
-                    drain_until_finalize(rx);
-                    return;
-                }
-            };
-
-        self.stream_active.store(true, Ordering::Release);
         self.touch_activity();
-        info!(
-            "Live streaming transcription started (model '{}', backend '{}')",
-            model_id, info.backend
-        );
 
         while let Ok(cmd) = rx.recv() {
             match cmd {
                 StreamCmd::Feed(pcm) => {
+                    // Audio queued ahead of a cancel is dropped, not decoded.
+                    if cancelled.load(Ordering::Acquire) {
+                        continue;
+                    }
                     self.touch_activity();
-                    lock_perf(&perf).record_feed(pcm.len());
-                    stream.feed(pcm);
+                    session.feed(pcm);
                 }
-                StreamCmd::Finalize(reply) => {
-                    // In auto mode the model's own LID is the best remaining
-                    // evidence; the snapshot is only materialized when it can
-                    // change the outcome.
-                    let want_language = matches!(output_language, OutputLanguageEvidence::Unknown);
-                    let result = match stream.finalize(want_language) {
-                        // After finalize the committed prefix holds the full
-                        // text; display() = committed + tentative is the safe read.
-                        Ok(Some(finalized)) => {
-                            let mut perf = lock_perf(&perf);
-                            perf.record_compute(finalized.elapsed);
-                            perf.record_update(&finalized.update);
-                            let output_language = match &output_language {
-                                OutputLanguageEvidence::Unknown => with_model_detected_language(
-                                    OutputLanguageEvidence::Unknown,
-                                    finalized.language,
-                                ),
-                                resolved => resolved.clone(),
-                            };
-                            Ok(Some(FinalizedStreamText {
-                                text: finalized.text.full,
-                                output_language,
-                                supported_languages: languages.clone(),
-                            }))
-                        }
-                        Ok(None) => {
-                            error!(
-                                "Live transcription could not be finalized; \
-                                 falling back to batch transcription"
-                            );
-                            self.forget_model_if_engine_dropped(
-                                &model_id,
-                                "live transcription failed and the model could not be restarted",
-                            );
-                            Ok(None)
-                        }
-                        Err(e) => {
-                            info!("Live transcription finalize stopped: {}", e);
-                            Err(e)
-                        }
-                    };
-                    let chars = match &result {
-                        Ok(Some(finalized)) => finalized.text.len(),
-                        _ => 0,
-                    };
-                    lock_perf(&perf).log_finalized(chars);
-                    let _ = reply.send(result);
+                StreamCmd::Finalize { reply, samples } => {
+                    let _ = reply.send(session.finish(samples));
                     return;
                 }
-                // Dropping the stream handle resets the worker's stream.
+                // Dropping the session resets the worker's stream.
                 StreamCmd::Cancel => return,
             }
         }
-        // The channel closed without finalize/cancel; dropping the stream
-        // handle resets the worker's stream. `_worker` drops after, clearing
-        // this worker's flags.
+        // The channel closed without finalize/cancel; dropping the session
+        // resets the worker's stream. `_worker` drops after, clearing this
+        // worker's flags.
     }
 
-    /// Flush the active stream and return its final, post-filtered text.
+    /// Flush the live decode (a stream, or chunks decoded while recording)
+    /// and return what it produced. `recorded_samples` is the length of the
+    /// whole recording: a chunked decode that saw less reports no result.
     ///
-    /// `Ok(None)` means no usable stream result exists and the caller should
+    /// `Ok(None)` means no usable live result exists and the caller should
     /// fall back to batch transcription. `Err` means the transcription was
     /// cancelled. There is no timeout here: waiting behind a model load is a
     /// queue position, not a failure (#1841), and the engine bounds the
     /// finalize itself by the audio it still has to decode.
-    pub fn finalize_stream(&self) -> Result<Option<String>> {
-        let Some(tx) = self.router.take() else {
+    fn finalize_live(&self, recorded_samples: usize) -> Result<Option<RunOutcome>> {
+        let Some(route) = self.router.take() else {
             return Ok(None);
         };
         let (reply_tx, reply_rx) = mpsc::channel();
-        if tx.send(StreamCmd::Finalize(reply_tx)).is_err() {
+        let finalize = StreamCmd::Finalize {
+            reply: reply_tx,
+            samples: recorded_samples,
+        };
+        if route.tx.send(finalize).is_err() {
             return Ok(None);
         }
-        let finalized = match reply_rx.recv() {
-            Ok(Ok(Some(finalized))) => finalized,
-            Ok(Ok(None)) | Err(_) => return Ok(None),
-            Ok(Err(e)) => return Err(e.into()),
-        };
-
-        let settings = get_settings(&self.app_handle);
-        // Streaming models do not receive a decode prompt, so custom words
-        // always go through the shared fuzzy post-correction path.
-        let filtered = post_process_transcription_text(
-            finalized.text,
-            &settings,
-            false,
-            &finalized.output_language,
-            &finalized.supported_languages,
-        );
-
-        self.maybe_unload_immediately("streaming transcription");
-        Ok(Some(filtered))
+        match reply_rx.recv() {
+            Ok(Ok(outcome)) => Ok(outcome),
+            Ok(Err(e)) => Err(e.into()),
+            Err(_) => Ok(None),
+        }
     }
 
-    /// Abandon any active stream without producing text (e.g. on cancel).
+    /// Abandon any live decode without producing text (e.g. on cancel). A
+    /// chunk already decoding finishes; audio queued behind it is dropped.
     pub fn cancel_stream(&self) {
-        if let Some(tx) = self.router.take() {
-            let _ = tx.send(StreamCmd::Cancel);
+        if let Some(route) = self.router.take() {
+            route.cancelled.store(true, Ordering::Release);
+            let _ = route.tx.send(StreamCmd::Cancel);
         }
         self.stream_active.store(false, Ordering::Release);
     }
@@ -975,7 +976,28 @@ impl TranscriptionManager {
         .emit(&self.app_handle);
     }
 
+    /// Transcribe a whole clip in batch: a re-transcribed history entry, or
+    /// a file from the CLI.
     pub fn transcribe(&self, audio: Vec<f32>) -> Result<String> {
+        Ok(self.complete(Instant::now(), audio, None)?.text)
+    }
+
+    /// Transcribe a finished recording: what its live decode produced, or a
+    /// batch run of the whole recording when there is no live result.
+    pub fn transcribe_recording(&self, samples: Vec<f32>) -> Result<Transcription> {
+        let started = Instant::now();
+        let live = self.finalize_live(samples.len())?;
+        self.complete(started, samples, live)
+    }
+
+    /// The final text of one transcription, from its live result or else a
+    /// batch run of `audio`. Every transcription finishes here.
+    fn complete(
+        &self,
+        started: Instant,
+        audio: Vec<f32>,
+        live: Option<RunOutcome>,
+    ) -> Result<Transcription> {
         #[cfg(debug_assertions)]
         if std::env::var("HANDY_FORCE_TRANSCRIPTION_FAILURE").is_ok() {
             return Err(anyhow::anyhow!(
@@ -983,90 +1005,27 @@ impl TranscriptionManager {
             ));
         }
 
-        // Update last activity timestamp
-        self.touch_activity();
-
-        let st = std::time::Instant::now();
         let audio_len = audio.len();
-
         debug!("Audio vector length: {}", audio_len);
-
         if audio.is_empty() {
             debug!("Empty audio vector");
             self.maybe_unload_immediately("empty audio");
-            return Ok(String::new());
+            return Ok(Transcription {
+                text: String::new(),
+                language: None,
+            });
         }
 
-        // Check if model is loaded, if not try to load it
-        {
-            // If the model is loading, wait for it to complete.
-            let mut is_loading = self.is_loading.lock().unwrap();
-            while *is_loading {
-                is_loading = self.loading_condvar.wait(is_loading).unwrap();
-            }
-
-            if !self.is_model_loaded() {
-                return Err(anyhow::anyhow!("Model is not loaded for transcription."));
-            }
-        }
-
-        // Get current settings for configuration
-        let settings = get_settings(&self.app_handle);
-
-        // Validate selected language against the model's supported languages.
-        // If the language isn't supported, fall back to "auto" to prevent errors.
-        // Validate against the model that's actually loaded (which can differ
-        // from settings.selected_model when a caller loaded a specific model —
-        // e.g. the --transcribe-file path's --model), not the persisted
-        // selection.
-        let active_model = self
-            .get_current_model()
-            .unwrap_or_else(|| settings.selected_model.clone());
-        // Resolve the persisted language *intent* into the language this model
-        // will actually use. The coercion is capability-aware (a must-pick model
-        // never receives "auto") and computed fresh here — it is never written
-        // back to settings, so the intent survives switching models and back.
-        let validated_language =
-            effective_language_for_model(&settings, self.model_manager.as_ref(), &active_model);
-        if validated_language != settings.selected_language {
-            debug!(
-                "Language intent '{}' resolved to '{}' for model '{}'",
-                settings.selected_language, validated_language, active_model
-            );
-        }
-
-        let Some(info) = self.engine.loaded() else {
-            return Err(anyhow::anyhow!(
-                "Model failed to load after auto-load attempt. Please check your model settings."
-            ));
+        let outcome = match live {
+            Some(outcome) => outcome,
+            None => self.decode_batch(audio)?,
         };
-        let run =
-            self.transcribe_cpp(info, audio, &settings, &validated_language, &active_model)?;
+        let settings = get_settings(&self.app_handle);
+        let language = outcome
+            .setup
+            .spoken_language(outcome.model_detected_language.as_deref());
+        let final_result = finish_text(outcome, &settings);
 
-        let output_language = with_model_detected_language(
-            resolve_output_language_evidence(
-                &settings,
-                run.applied_language_hint.as_deref(),
-                &run.languages,
-                run.output_was_translated,
-            ),
-            run.model_detected_language,
-        );
-        debug!("Output language evidence: {:?}", output_language);
-
-        // Apply fuzzy word correction if custom words are configured — UNLESS the
-        // words were already handed to the model as an initial prompt (whisper
-        // family). We don't pass a prompt to non-whisper models (it requires the
-        // whisper-kind run extension), so they still get fuzzy correction here.
-        let filtered_result = post_process_transcription_text(
-            run.text,
-            &settings,
-            run.model_is_whisper,
-            &output_language,
-            &run.languages,
-        );
-
-        let et = std::time::Instant::now();
         let translation_note = if settings.translate_to_english {
             " (translated)"
         } else {
@@ -1075,15 +1034,13 @@ impl TranscriptionManager {
         // Real-time factor. Input PCM is 16 kHz mono, so audio length in seconds
         // is samples / 16000. `speedup` is audio_secs / elapsed_secs — e.g. 4.00x
         // means transcribed 4x faster than real time
-        let elapsed_secs = (et - st).as_secs_f64();
+        let elapsed_secs = started.elapsed().as_secs_f64();
         let audio_secs = audio_len as f64 / 16_000.0;
         let speedup = real_time_factor(audio_secs, elapsed_secs);
         info!(
             "Transcription completed in {:.2}s for {:.2}s of audio ({:.2}x real-time){}",
             elapsed_secs, audio_secs, speedup, translation_note
         );
-
-        let final_result = filtered_result;
 
         if final_result.is_empty() {
             info!("Transcription result is empty");
@@ -1096,118 +1053,381 @@ impl TranscriptionManager {
 
         self.maybe_unload_immediately("transcription");
 
-        Ok(final_result)
+        Ok(Transcription {
+            text: final_result,
+            language: Some(language),
+        })
     }
 
-    /// transcribe-cpp: the model runs in the engine's worker process, which
-    /// recovers from crashes and hangs itself. The loaded model's live
-    /// capabilities (cheap GGUF-metadata reads) are the source of truth, not
-    /// the ModelManager copy. The whisper run extension is kind-tagged, so
-    /// non-whisper archs (parakeet, voxtral, …) reject it with INVALID_ARG;
-    /// attach it — and translate — only where supported.
+    /// Decode a whole clip with the loaded model, loading it first if a load
+    /// is under way.
+    fn decode_batch(&self, audio: Vec<f32>) -> Result<RunOutcome> {
+        // A cancel from here on (during the model-load wait or chunk planning
+        // included) stops every run of this transcription.
+        let mark = self.engine.cancel_mark();
+        self.touch_activity();
+        let batch = self.batch_context(&audio)?;
+        self.transcribe_cpp(mark, batch, audio)
+    }
+
+    /// Waits out any model load, then reads what a batch transcription of
+    /// `audio` runs with: the loaded model, the settings, and the language
+    /// resolved for it.
+    fn batch_context(&self, audio: &[f32]) -> Result<BatchContext> {
+        {
+            let mut is_loading = self.is_loading.lock().unwrap();
+            while *is_loading {
+                is_loading = self.loading_condvar.wait(is_loading).unwrap();
+            }
+        }
+        let Some(info) = self.engine.loaded() else {
+            return Err(anyhow::anyhow!("Model is not loaded for transcription."));
+        };
+
+        let settings = get_settings(&self.app_handle);
+        // Validate against the model that's actually loaded (which can differ
+        // from settings.selected_model when a caller loaded a specific model —
+        // e.g. the --transcribe-file path's --model), not the persisted
+        // selection.
+        let active_model = self
+            .get_current_model()
+            .unwrap_or_else(|| settings.selected_model.clone());
+        let plan = self.language_plan(&settings, &active_model, &info);
+        let setup = self.setup_for(&info, &settings, &plan, audio);
+        Ok(BatchContext {
+            info,
+            settings,
+            active_model,
+            setup,
+        })
+    }
+
+    /// How a transcription on `model_id` picks its language, decided before
+    /// any audio. Computed fresh each time and never written back to
+    /// settings, so the persisted intent survives switching models and back.
+    fn language_plan(&self, settings: &AppSettings, model_id: &str, info: &LoadedInfo) -> Plan {
+        let model = self.model_manager.get_model_info(model_id);
+        crate::language_detection::plan_for(
+            settings,
+            model.as_ref(),
+            info.capabilities.supports_streaming,
+        )
+    }
+
+    /// Resolves `plan` with the transcription's `audio` into the run setup
+    /// every run of it uses. Detection runs only for a detect plan.
+    fn setup_for(
+        &self,
+        info: &LoadedInfo,
+        settings: &AppSettings,
+        plan: &Plan,
+        audio: &[f32],
+    ) -> RunSetup {
+        // No VAD pass when the detector isn't there to use the speech.
+        let speech = if !plan.detects() {
+            Some(Vec::new())
+        } else if self.model_manager.language_detector_path().is_some() {
+            Some(self.detection_speech(settings, audio))
+        } else {
+            None
+        };
+        let language = plan.decide(speech.as_deref(), |speech, allowed| {
+            let path = self
+                .model_manager
+                .language_detector_path()
+                .ok_or(IdentifyError::Missing)?;
+            self.language_detector
+                .identify(&path, speech, allowed)
+                .map_err(IdentifyError::Failed)
+        });
+        info!(
+            "Transcription language: {} ({:?})",
+            language.intent(),
+            language.source
+        );
+        run_setup(info, settings, language)
+    }
+
+    /// The first window of speech in `audio`: silence is always cut out by
+    /// VAD first, whatever `vad_enabled` says, so the window is all speech.
+    fn detection_speech(&self, settings: &AppSettings, audio: &[f32]) -> Vec<f32> {
+        create_smoothed_detector(settings.vad_backend, &self.app_handle)
+            .and_then(|mut vad| {
+                speech_head(
+                    &mut vad,
+                    audio,
+                    settings.language_detection_window_samples(),
+                )
+            })
+            .unwrap_or_else(|e| {
+                warn!("Language detection: VAD failed: {e:#}");
+                Vec::new()
+            })
+    }
+
     fn transcribe_cpp(
         &self,
-        info: LoadedInfo,
+        mark: CancelMark,
+        batch: BatchContext,
         audio: Vec<f32>,
-        settings: &AppSettings,
-        validated_language: &str,
-        active_model: &str,
     ) -> Result<RunOutcome> {
-        // Whether the model advertises Feature::InitialPrompt. Informational
-        // (logged below); the whisper run extension and the fuzzy-correction
-        // skip are gated on `model_is_whisper` instead, since non-whisper
-        // archs can advertise the feature while rejecting the whisper-kind
-        // extension.
-        let model_takes_initial_prompt = info.supports_initial_prompt;
-        let model_is_whisper = info.arch == "whisper";
-        let model_supports_translate = info.capabilities.supports_translate;
-        let languages = info.capabilities.languages;
-        debug!(
-            "transcribe-cpp model '{}' on '{}': initial_prompt={}, translate={}, languages={:?}",
-            settings.selected_model,
-            info.backend,
-            model_takes_initial_prompt,
-            model_supports_translate,
-            languages
-        );
-
-        // Custom words become the initial prompt ONLY for models that accept
-        // one (whisper family). Attaching the whisper run extension to a
-        // non-whisper arch is rejected with INVALID_ARG, so skip it there and
-        // let the fuzzy post-correction handle custom words instead.
-        let family = if settings.custom_words.is_empty() || !model_is_whisper {
-            None
-        } else {
-            Some(RunExtension::Whisper(WhisperRunOptions {
-                initial_prompt: Some(settings.custom_words.join(", ")),
-                ..Default::default()
-            }))
-        };
-
-        let run_plan = transcribe_cpp_run_plan(
-            settings.translate_to_english,
-            validated_language,
-            &languages,
-            model_supports_translate,
-        );
-        let output_was_translated = run_plan.target_language.as_deref() == Some("en");
-        let applied_language_hint = run_plan.language.clone();
-
-        let run_options = RunOptions {
-            task: run_plan.task,
-            language: run_plan.language,
-            target_language: run_plan.target_language,
-            family,
-            ..Default::default()
-        };
-
-        debug!(
-            "transcribe-cpp run: task={:?}, language={:?}, initial_prompt={}",
-            run_options.task,
-            run_options.language,
-            run_options.family.is_some()
-        );
-
-        let transcript = match self.engine.transcribe(audio, run_options) {
-            Ok(transcript) => transcript,
-            Err(EngineError::Cancelled) => return Err(EngineError::Cancelled.into()),
-            Err(e) => {
-                self.forget_model_if_engine_dropped(active_model, &e.to_string());
-                return Err(anyhow::anyhow!(
-                    "transcribe-cpp transcription failed: {}",
-                    e
-                ));
-            }
-        };
+        let BatchContext {
+            info,
+            settings,
+            active_model,
+            setup,
+        } = batch;
+        // `mark` covers every chunk, so a cancel between two stops the rest.
+        // A failed chunk fails the whole transcription.
+        let (transcripts, setup) =
+            match batch_decode(ModelTraits::of(&info), settings.long_form_chunking) {
+                BatchDecode::Chunked => ChunkedDecode::decode_clip(
+                    self,
+                    mark,
+                    ChunkSetup::Ready(Box::new(setup)),
+                    audio,
+                    &active_model,
+                    settings.vad_backend,
+                )
+                .map_err(engine_error)?,
+                BatchDecode::Whole => {
+                    let transcript = self
+                        .run_batch(mark, audio, &setup.run_options, &active_model)
+                        .map_err(engine_error)?;
+                    (vec![transcript], setup)
+                }
+            };
+        let (text, model_detected_language) = join_chunks(transcripts);
         Ok(RunOutcome {
-            text: transcript.text,
-            languages,
-            applied_language_hint,
-            output_was_translated,
-            // Whisper's audio-based LID (auto mode only; `None` when a
-            // language hint was passed).
-            model_detected_language: transcript.language,
-            model_is_whisper,
+            setup,
+            text,
+            model_detected_language,
         })
+    }
+
+    /// One batch run of a transcription that began at `mark`, so a cancel
+    /// since then stops it. Keeps the idle watcher from unloading the model
+    /// between the runs of a chunked transcription.
+    fn run_batch(
+        &self,
+        mark: CancelMark,
+        pcm: Vec<f32>,
+        run_options: &RunOptions,
+        active_model: &str,
+    ) -> Result<Transcript, EngineError> {
+        self.touch_activity();
+        self.engine
+            .transcribe_since(mark, pcm, run_options.clone())
+            .inspect_err(|e| {
+                if !matches!(e, EngineError::Cancelled) {
+                    self.forget_model_if_engine_dropped(active_model, &e.to_string());
+                }
+            })
+            .map(|mut transcript| {
+                if echoes_vocabulary(&transcript.text, &run_options.vocabulary) {
+                    info!("The model returned the custom words, not speech; dropping them");
+                    transcript.text.clear();
+                }
+                transcript
+            })
     }
 }
 
-/// What a batch transcription produced, plus what post-processing needs to
-/// know about how it was produced.
+/// What a batch transcription runs with, read once before its first run.
+struct BatchContext {
+    info: LoadedInfo,
+    settings: AppSettings,
+    active_model: String,
+    setup: RunSetup,
+}
+
+/// A finished transcription.
+pub struct Transcription {
+    pub text: String,
+    /// The language it ran in and how that was chosen; `None` when there was
+    /// no audio to run.
+    pub language: Option<LanguageDecision>,
+}
+
+/// What one transcription decoded (live or in batch), with how its runs were
+/// set up, which post-processing needs to know.
 struct RunOutcome {
+    setup: RunSetup,
     text: String,
-    /// The model's supported languages.
+    /// The language the model itself detected, if it reported one.
+    model_detected_language: Option<String>,
+}
+
+/// One transcription's final text: its output language resolved, then
+/// post-processed.
+fn finish_text(outcome: RunOutcome, settings: &AppSettings) -> String {
+    let RunOutcome {
+        setup,
+        text,
+        model_detected_language,
+    } = outcome;
+    let output_language = setup.output_language(settings, model_detected_language);
+    debug!("Output language evidence: {:?}", output_language);
+    // Skip fuzzy correction if the model already got the custom words.
+    post_process_transcription_text(
+        text,
+        settings,
+        setup.custom_words_prompted(),
+        &output_language,
+        &setup.languages,
+    )
+}
+
+/// How every run of one transcription (each chunk, or a whole clip) is
+/// configured on the loaded model, and what post-processing needs to know.
+struct RunSetup {
+    run_options: RunOptions,
+    /// The language every run uses, and how it was chosen.
+    language: LanguageDecision,
     languages: Vec<String>,
     applied_language_hint: Option<String>,
     output_was_translated: bool,
-    /// The language the model itself detected, if it reported one.
-    model_detected_language: Option<String>,
-    /// Whether the loaded model is actually whisper-family (arch string).
-    /// Non-whisper archs (e.g. Voxtral Small) can advertise
-    /// Feature::InitialPrompt yet reject the whisper-kind run extension with
-    /// INVALID_ARG, so the whisper extension must be gated on the arch, not
-    /// on the feature (see #1601).
-    model_is_whisper: bool,
+}
+
+impl RunSetup {
+    /// Custom words went to the model as vocabulary; skip fuzzy correction.
+    fn custom_words_prompted(&self) -> bool {
+        !self.run_options.vocabulary.is_empty()
+    }
+
+    /// The language the runs were in. When the model decided, the language
+    /// it reported (if any).
+    fn spoken_language(&self, model_detected_language: Option<&str>) -> LanguageDecision {
+        let mut decision = self.language.clone();
+        if decision.language.is_none() {
+            decision.language = model_detected_language
+                .filter(|language| !language.is_empty() && *language != "auto")
+                .map(str::to_string);
+        }
+        decision
+    }
+
+    /// What the output language is known to be, given the model's own
+    /// detection when it reported one.
+    fn output_language(
+        &self,
+        settings: &AppSettings,
+        model_detected_language: Option<String>,
+    ) -> OutputLanguageEvidence {
+        with_model_detected_language(
+            resolve_output_language_evidence(
+                settings,
+                self.applied_language_hint.as_deref(),
+                self.language.source == LanguageSource::Detected,
+                &self.languages,
+                self.output_was_translated,
+            ),
+            model_detected_language,
+        )
+    }
+}
+
+/// The loaded model's live capabilities (cheap GGUF-metadata reads) are the
+/// source of truth, not the ModelManager copy; translate is gated on what the
+/// model advertises.
+fn run_setup(info: &LoadedInfo, settings: &AppSettings, language: LanguageDecision) -> RunSetup {
+    let model_supports_translate = info.capabilities.supports_translate;
+    let languages = info.capabilities.languages.clone();
+    debug!(
+        "transcribe-cpp model '{}' on '{}': initial_prompt={}, vocabulary={}, translate={}, languages={:?}",
+        settings.selected_model,
+        info.backend,
+        info.supports_initial_prompt,
+        info.supports_vocabulary,
+        model_supports_translate,
+        languages
+    );
+
+    let run_plan = transcribe_cpp_run_plan(
+        settings.translate_to_english,
+        language.intent(),
+        &languages,
+        model_supports_translate,
+    );
+    let output_was_translated = run_plan.target_language.as_deref() == Some("en");
+    let applied_language_hint = run_plan.language.clone();
+    if applied_language_hint.is_none()
+        && matches!(
+            language.source,
+            LanguageSource::Detected | LanguageSource::Fallback
+        )
+    {
+        if let Some(chosen) = &language.language {
+            warn!(
+                "Language '{}' isn't one the loaded model advertises ({:?}); it runs without a language",
+                chosen, languages
+            );
+        }
+    }
+    // The model wasn't told a language, so record what it reports instead.
+    let language = if applied_language_hint.is_none() && language.language.is_some() {
+        LanguageDecision {
+            language: None,
+            source: LanguageSource::Model,
+        }
+    } else {
+        language
+    };
+
+    let run_options = RunOptions {
+        task: run_plan.task,
+        language: run_plan.language,
+        target_language: run_plan.target_language,
+        vocabulary: vocabulary_for_model(info.supports_vocabulary, &settings.custom_words),
+        ..Default::default()
+    };
+
+    debug!(
+        "transcribe-cpp run: task={:?}, language={:?}, vocabulary_terms={}",
+        run_options.task,
+        run_options.language,
+        run_options.vocabulary.len()
+    );
+
+    RunSetup {
+        run_options,
+        language,
+        languages,
+        applied_language_hint,
+        output_was_translated,
+    }
+}
+
+/// A batch run's error: a cancel stays recognisable as one.
+fn engine_error(e: EngineError) -> anyhow::Error {
+    match e {
+        EngineError::Cancelled => EngineError::Cancelled.into(),
+        e => anyhow::anyhow!("transcribe-cpp transcription failed: {}", e),
+    }
+}
+
+/// One transcription's text from its chunks, in order, and the model's
+/// detected language (Whisper's audio-based LID, auto mode only; `None` when a
+/// language hint was passed). Chunks that disagree leave it unknown. A single
+/// transcript passes through untouched.
+fn join_chunks(transcripts: Vec<Transcript>) -> (String, Option<String>) {
+    let language = agreed_language(&transcripts);
+    let text = match <[Transcript; 1]>::try_from(transcripts) {
+        Ok([one]) => one.text,
+        Err(many) => {
+            chunking::join_transcripts(&many.iter().map(|t| t.text.as_str()).collect::<Vec<_>>())
+        }
+    };
+    (text, language)
+}
+
+/// The language every chunk's model reported, if they all agree.
+fn agreed_language(transcripts: &[Transcript]) -> Option<String> {
+    let mut detected = transcripts.iter().map(|t| t.language.clone());
+    detected
+        .next()
+        .flatten()
+        .filter(|first| detected.all(|language| language.as_ref() == Some(first)))
 }
 
 fn emit_stream_text(app_handle: &AppHandle, committed: &str, tentative: &str) {
@@ -1330,29 +1550,13 @@ fn real_time_factor(audio_secs: f64, compute_secs: f64) -> f64 {
     }
 }
 
-/// Resolve the persisted language intent into the language a specific model can
-/// use without writing the coerced value back to settings.
-fn effective_language_for_model(
-    settings: &AppSettings,
-    model_manager: &ModelManager,
-    model_id: &str,
-) -> String {
-    match model_manager.get_model_info(model_id) {
-        Some(info) => crate::managers::model::effective_language(
-            &settings.selected_language,
-            &info.supported_languages,
-            info.supports_language_detection,
-        ),
-        None => settings.selected_language.clone(),
-    }
-}
-
 /// Resolve how confidently Handy knows the language of the text produced by a
 /// transcription run. The UI language is deliberately not part of this
 /// decision.
 fn resolve_output_language_evidence(
     settings: &AppSettings,
     applied_language_hint: Option<&str>,
+    detected: bool,
     supported_languages: &[String],
     translated_to_english: bool,
 ) -> OutputLanguageEvidence {
@@ -1366,6 +1570,9 @@ fn resolve_output_language_evidence(
     // drops a requested hint when the loaded model does not advertise it.
     if let Some(language) = applied_language_hint.filter(|lang| !lang.is_empty() && *lang != "auto")
     {
+        if detected {
+            return OutputLanguageEvidence::Detected(language.to_string());
+        }
         if settings.selected_language != "auto"
             && crate::managers::model::canonical_language_code(&settings.selected_language)
                 == crate::managers::model::canonical_language_code(language)
@@ -1402,6 +1609,47 @@ fn with_model_detected_language(
         }
         (evidence, _) => evidence,
     }
+}
+
+/// Custom words for transcribe-cpp's `vocabulary` slot, in priority order.
+/// Empty for models without Feature::Vocabulary, which would warn on every run
+/// and rely on fuzzy correction instead.
+fn vocabulary_for_model(supports_vocabulary: bool, custom_words: &[String]) -> Vec<String> {
+    if supports_vocabulary {
+        custom_words.to_vec()
+    } else {
+        Vec::new()
+    }
+}
+
+/// Whether `text` is the custom words read back instead of a transcript. A
+/// model that takes them as a prompt can answer audio with no speech in it by
+/// repeating the list, or the end of it, in order.
+fn echoes_vocabulary(text: &str, vocabulary: &[String]) -> bool {
+    let words = |s: &str| -> Vec<String> {
+        s.split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    };
+    let said = words(text);
+    // Walk the text once, finding the custom words in the order of the list.
+    let (mut at, mut found, mut covered) = (0, 0, 0);
+    for term in vocabulary.iter().map(|term| words(term)) {
+        if term.is_empty() {
+            continue;
+        }
+        if let Some(offset) = said[at..].windows(term.len()).position(|w| w == term) {
+            at += offset + term.len();
+            found += 1;
+            covered += term.len();
+        }
+    }
+    // A sentence that uses a few custom words is speech. Three or more of
+    // them in list order, with next to nothing else, is the list. A long list
+    // reads back as a longer run, and the fork's default one holds everyday
+    // commands ("commit, push, deploy") in order, so it takes more.
+    found >= 3.max(vocabulary.len() / 10) && covered * 4 >= said.len() * 3
 }
 
 struct TranscribeCppRunPlan {
@@ -1447,17 +1695,14 @@ fn post_process_transcription_text(
     output_language: &OutputLanguageEvidence,
     supported_languages: &[String],
 ) -> String {
-    let converts_script = settings.chinese_script != ChineseScript::AsTranscribed;
     fail_open_text_transform(raw, |raw| {
         // Last-resort language evidence: confidence-gated detection from the
         // transcribed text itself, constrained to the model's languages. Only
-        // consulted when it can change the outcome (built-in gated fillers or
-        // Chinese script conversion).
+        // consulted when it can change the outcome (built-in gated fillers).
         let output_language = match output_language {
             OutputLanguageEvidence::Unknown
-                if converts_script
-                    || (settings.filler_word_removal_enabled
-                        && settings.custom_filler_words.is_none()) =>
+                if settings.filler_word_removal_enabled
+                    && settings.custom_filler_words.is_none() =>
             {
                 match detect_output_language(&raw, supported_languages) {
                     Some(language) => {
@@ -1471,16 +1716,11 @@ fn post_process_transcription_text(
         };
 
         // Convert the script before custom words so they match in the script
-        // the user writes in. Only output known to be Chinese is touched, so
-        // e.g. Japanese kanji are never rewritten.
-        let variety = output_language
-            .language()
-            .and_then(ChineseVariety::from_language);
-        let raw = match variety {
-            Some(variety) if converts_script => {
-                convert_chinese_script(&raw, variety, settings.chinese_script)
-            }
-            _ => raw,
+        // the user writes in. Decided from the text, since mixed Mandarin/English
+        // is often detected as English; Japanese is never rewritten.
+        let raw = match chinese_variety_for_text(&raw, &output_language) {
+            Some(variety) => convert_chinese_script(&raw, variety, settings.chinese_script),
+            None => raw,
         };
 
         let corrected = if !settings.custom_words.is_empty() && !custom_words_already_prompted {
@@ -1500,60 +1740,36 @@ fn post_process_transcription_text(
             settings.filler_word_removal_enabled,
         );
 
-        normalize_transcription_output(&without_fillers)
+        let text = normalize_transcription_output(&without_fillers);
+        // Short, wordless clips often come back as just "." or "?".
+        if text.chars().any(char::is_alphanumeric) {
+            text
+        } else {
+            String::new()
+        }
     })
 }
 
-/// Characters to wait for before detecting the preview's language. A lone
-/// Chinese character reads as Mandarin, but Japanese often opens with kanji
-/// before any kana; waiting a few characters keeps those from locking in.
-const PREVIEW_DETECTION_MIN_CHARS: usize = 6;
-
-/// Converts live-preview text into the configured Chinese script as it streams.
-///
-/// The preview is cosmetic: the final paste re-resolves the language and
-/// converts on its own, so this only has to look right while speaking.
+/// Converts live-preview text into the configured Chinese script as it
+/// streams, by the same rule as the final paste so the two agree.
 struct PreviewScript {
     script: ChineseScript,
-    variety: Option<ChineseVariety>,
-    /// The language wasn't known when the stream started (auto-detect), so it
-    /// is detected from the streamed text until it turns out to be Chinese.
-    detect: bool,
+    output_language: OutputLanguageEvidence,
 }
 
 impl PreviewScript {
     fn new(script: ChineseScript, output_language: &OutputLanguageEvidence) -> Self {
-        let enabled = script != ChineseScript::AsTranscribed;
         Self {
             script,
-            variety: output_language
-                .language()
-                .and_then(ChineseVariety::from_language)
-                .filter(|_| enabled),
-            detect: enabled && *output_language == OutputLanguageEvidence::Unknown,
+            output_language: output_language.clone(),
         }
     }
 
     /// Converts the model's raw committed/tentative text. Always fed the raw
-    /// text, never a previous conversion, so it stays consistent with the
-    /// final conversion. Once Chinese is detected it sticks for the rest of
-    /// the stream so the preview doesn't flip back and forth.
-    fn convert(
-        &mut self,
-        committed: &str,
-        tentative: &str,
-        supported_languages: &[String],
-    ) -> (String, String) {
-        if self.variety.is_none() && self.detect {
-            let text = format!("{committed}{tentative}");
-            if text.chars().count() >= PREVIEW_DETECTION_MIN_CHARS {
-                self.variety = detect_output_language(&text, supported_languages)
-                    .as_deref()
-                    .and_then(ChineseVariety::from_language);
-            }
-        }
-
-        match self.variety {
+    /// text, never a previous conversion.
+    fn convert(&self, committed: &str, tentative: &str) -> (String, String) {
+        let text = format!("{committed}{tentative}");
+        match chinese_variety_for_text(&text, &self.output_language) {
             Some(variety) => (
                 convert_chinese_script(committed, variety, self.script),
                 convert_chinese_script(tentative, variety, self.script),
@@ -1616,7 +1832,7 @@ fn drain_until_finalize(rx: mpsc::Receiver<StreamCmd>) {
     while let Ok(cmd) = rx.recv() {
         match cmd {
             StreamCmd::Feed(_) => {}
-            StreamCmd::Finalize(reply) => {
+            StreamCmd::Finalize { reply, .. } => {
                 let _ = reply.send(Ok(None));
                 break;
             }
@@ -1852,7 +2068,7 @@ mod tests {
     #[test]
     fn non_chinese_output_is_never_converted() {
         let settings = AppSettings {
-            chinese_script: ChineseScript::Traditional,
+            chinese_script: ChineseScript::TraditionalTw,
             ..Default::default()
         };
         for evidence in [
@@ -1870,6 +2086,44 @@ mod tests {
 
             assert_eq!(result, "学校に行きます", "{evidence:?}");
         }
+    }
+
+    #[test]
+    fn mixed_chinese_english_detected_as_english_is_converted() {
+        // #2239: Whisper tags mixed Mandarin/English runs as English.
+        let settings = AppSettings {
+            chinese_script: ChineseScript::TraditionalTw,
+            filler_word_removal_enabled: false,
+            ..Default::default()
+        };
+        let result = post_process_transcription_text(
+            "欸我跟你说，我今天早上本来想要去咖啡厅工作，结果一打开电脑就发现，Oh my god, I forgot to charge my laptop last night.".to_string(),
+            &settings,
+            false,
+            &OutputLanguageEvidence::ModelDetected("en".to_string()),
+            &languages(&["zh", "en", "ja"]),
+        );
+
+        assert_eq!(
+            result,
+            "欸我跟你說，我今天早上本來想要去咖啡廳工作，結果一打開電腦就發現，Oh my god, I forgot to charge my laptop last night."
+        );
+    }
+
+    #[test]
+    fn preview_converts_mixed_text_but_not_japanese() {
+        let preview = PreviewScript::new(
+            ChineseScript::TraditionalTw,
+            &OutputLanguageEvidence::Unknown,
+        );
+        assert_eq!(
+            preview.convert("我跟你说，", "I forgot my laptop"),
+            ("我跟你說，".to_string(), "I forgot my laptop".to_string())
+        );
+        assert_eq!(
+            preview.convert("学校に", "行きます"),
+            ("学校に".to_string(), "行きます".to_string())
+        );
     }
 
     #[test]
@@ -1898,7 +2152,8 @@ mod tests {
             ..Default::default()
         };
         let supported = languages(&["en", "pt"]);
-        let evidence = resolve_output_language_evidence(&settings, Some("pt"), &supported, false);
+        let evidence =
+            resolve_output_language_evidence(&settings, Some("pt"), false, &supported, false);
 
         let result = post_process_transcription_text(
             "eu vi um carro".to_string(),
@@ -1922,8 +2177,13 @@ mod tests {
             ..Default::default()
         };
 
-        let evidence =
-            resolve_output_language_evidence(&settings, Some("nb"), &languages(&["nb"]), false);
+        let evidence = resolve_output_language_evidence(
+            &settings,
+            Some("nb"),
+            false,
+            &languages(&["nb"]),
+            false,
+        );
 
         assert_eq!(
             evidence,
@@ -1937,8 +2197,13 @@ mod tests {
             selected_language: "auto".to_string(),
             ..Default::default()
         };
-        let evidence =
-            resolve_output_language_evidence(&settings, None, &languages(&["en", "pt"]), false);
+        let evidence = resolve_output_language_evidence(
+            &settings,
+            None,
+            false,
+            &languages(&["en", "pt"]),
+            false,
+        );
 
         // Too short for a reliable text detection, so the gated "um" must
         // survive; the universal "uhm" is removed regardless.
@@ -2028,7 +2293,7 @@ mod tests {
         };
 
         let evidence =
-            resolve_output_language_evidence(&settings, None, &languages(&["en"]), false);
+            resolve_output_language_evidence(&settings, None, false, &languages(&["en"]), false);
 
         assert_eq!(
             evidence,
@@ -2046,6 +2311,7 @@ mod tests {
         let evidence = resolve_output_language_evidence(
             &settings,
             Some("en"),
+            false,
             &languages(&["en", "de"]),
             false,
         );
@@ -2066,7 +2332,7 @@ mod tests {
         };
         let supported = languages(&["en", "de", "pt"]);
 
-        let evidence = resolve_output_language_evidence(&settings, None, &supported, false);
+        let evidence = resolve_output_language_evidence(&settings, None, false, &supported, false);
         assert_eq!(evidence, OutputLanguageEvidence::Unknown);
 
         let result = post_process_transcription_text(
@@ -2093,6 +2359,7 @@ mod tests {
             resolve_output_language_evidence(
                 &settings,
                 plan.language.as_deref(),
+                false,
                 &supported,
                 false,
             ),
@@ -2110,6 +2377,7 @@ mod tests {
         let evidence = resolve_output_language_evidence(
             &settings,
             Some("pt"),
+            false,
             &languages(&["en", "pt"]),
             true,
         );
@@ -2142,6 +2410,87 @@ mod tests {
         assert!(matches!(plan.task, Task::Transcribe));
         assert_eq!(plan.language.as_deref(), Some("es"));
         assert_eq!(plan.target_language, None);
+    }
+
+    #[test]
+    fn fuzzy_correction_is_skipped_exactly_when_vocabulary_was_sent() {
+        let settings = AppSettings {
+            selected_language: "en".to_string(),
+            custom_words: vec!["Handy".to_string()],
+            ..Default::default()
+        };
+        let evidence = OutputLanguageEvidence::UserSelected("en".to_string());
+        let supported = languages(&["en"]);
+
+        // The model was already prompted with the term: leave its output alone.
+        let prompted = post_process_transcription_text(
+            "i use handy every day".to_string(),
+            &settings,
+            true,
+            &evidence,
+            &supported,
+        );
+        assert_eq!(prompted, "i use handy every day");
+
+        // No vocabulary sent: the fuzzy post-correction fixes the casing.
+        let corrected = post_process_transcription_text(
+            "i use handy every day".to_string(),
+            &settings,
+            false,
+            &evidence,
+            &supported,
+        );
+        assert_eq!(corrected, "i use Handy every day");
+    }
+
+    #[test]
+    fn custom_words_read_back_are_not_a_transcript() {
+        let words = [
+            "Handy",
+            "Qwen",
+            "VRAM",
+            "Claude",
+            "Opus",
+            "Codex",
+            "GPT-6.1 Sol",
+        ]
+        .map(String::from);
+
+        // The shapes Qwen3-ASR returned for recordings of room noise (#2498).
+        for echo in [
+            "Handy Qwen VRAM Claude Opus Codex GPT-6.1 Sol.",
+            "手 Handy Qwen VRAM Claude Opus Codex GPT-6.1 Sol.",
+            // Only the end of the list, as with a long one.
+            "Claude Opus Codex GPT-6.1 Sol",
+            // With a word of its own in front.
+            "Ich bin ein Handy Qwen VRAM Claude Opus Codex GPT-6.1 Sol",
+        ] {
+            assert!(echoes_vocabulary(echo, &words), "{echo}");
+        }
+
+        for speech in [
+            "",
+            "Okay.",
+            "I asked Claude to compare Opus and Codex on my Handy fork.",
+            // Too few of them to tell from someone saying them.
+            "Claude Opus",
+            "GPT-6.1 Sol",
+            // Not the order of the list.
+            "Codex, Opus, Claude",
+        ] {
+            assert!(!echoes_vocabulary(speech, &words), "{speech}");
+        }
+        assert!(!echoes_vocabulary("Handy Qwen VRAM", &[]));
+
+        let fork_words = crate::settings::get_default_settings().custom_words;
+        assert!(echoes_vocabulary(&fork_words.join(", "), &fork_words));
+        assert!(echoes_vocabulary(
+            &fork_words[fork_words.len() - 12..].join(", "),
+            &fork_words
+        ));
+        for speech in ["Commit, push, deploy.", "commit push merge rebase"] {
+            assert!(!echoes_vocabulary(speech, &fork_words), "{speech}");
+        }
     }
 }
 
